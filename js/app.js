@@ -2,7 +2,7 @@ import { MONTHS, monthBars, showTip, hideTip } from "./charts.js";
 import { DEFS, info } from "./defs.js";
 import { aboutHTML, siteLinksHTML } from "./about.js";
 import { track, initTracking } from "./track.js";
-import { wxStripHTML, bindWxStrips, wxChipsHTML, wxPasses, wxCSS } from "./strip.js";
+import { wxStripHTML, bindWxStrips, wxChipsHTML, wxWhenHTML, wxPasses, wxCSS, weekendIdx, WX_CHIPS } from "./strip.js";
 
 const CAT = {
   mtb:    { label: "Mountain bike", short: "MTB", color: "#eda100", desc: "Lifts, trails, enduro" },
@@ -52,6 +52,7 @@ const state = Object.assign({
 }, saved, { selected: null, search: "" });
 for (const k of Object.keys(CHIPS)) if (!Array.isArray(state.types[k])) state.types[k] = [];
 if (!Array.isArray(state.wxChips)) state.wxChips = [];
+state.wxChips = state.wxChips.filter(k => k in WX_CHIPS.rain); // drops chips that were retired (e.g. "Dry ahead")
 const persist = () => {
   const { selected, ...rest } = state;
   localStorage.setItem("waywardbike2", JSON.stringify(rest));
@@ -105,11 +106,46 @@ function staleNote(d) {
   const lag = daysOld(c.asOf) - daysOld(latestAsOf());
   return lag >= 3 ? `This forecast is from ${fmtDay(c.asOf)}, ${lag} days older than the other places: the last updates failed for this one.` : "";
 }
+// ---- the "When" switch: next 7 days (rated by scripts/update_conditions.py) or the coming weekend (rated here) ----
+const isWeekend = () => state.wxWhen === "weekend";
+const whenText = () => isWeekend() ? "this weekend" : "this week";
+const isoAt = (wx, i) => { const t = new Date(wx.start + "T12:00:00Z"); t.setUTCDate(t.getUTCDate() + i); return t.toISOString().slice(0, 10); };
+/** The weekend version of rate() in update_conditions.py, same thresholds, over Sat + Sun (just today on a Sunday). */
+function rateWeekend(d, c) {
+  if (!c.wx || !c.next7) return null;
+  const k = weekendIdx(c.wx), dates = k.map(i => isoAt(c.wx, i));
+  const days = c.next7.filter(x => dates.includes(x.date) && x.tmax != null);
+  if (!days.length) return null;
+  const mean = (f) => days.reduce((a, x) => a + f(x), 0) / days.length;
+  const hi = mean(x => x.tmax), lo = mean(x => x.tmin), wet = days.filter(x => x.rain >= 3).length;
+  const rainWk = Math.round(days.reduce((a, x) => a + x.rain, 0)), dirt = d.category === "mtb" || d.category === "gravel";
+  let before = 0; for (let i = k[0] - 3; i < k[0]; i++) before += c.wx.rain[i] || 0;
+  const out = []; // [level, text], 2 = poor, 1 = mixed
+  if ((c.snowDepth || 0) >= 5) out.push([2, `Snow on the ground at ~${num(d.refElev)} m (${c.snowDepth} cm, modelled)`]);
+  if (hi < 5) out.push([2, `Cold: highs around ${Math.round(hi)}°C`]); else if (hi < 11) out.push([1, `Chilly: highs around ${Math.round(hi)}°C`]);
+  if (hi >= 36) out.push([2, `Very hot: highs around ${Math.round(hi)}°C`]); else if (hi >= 31) out.push([1, `Hot: highs around ${Math.round(hi)}°C`]);
+  if (wet && wet === days.length) out.push([2, `Wet weekend: rain forecast (${rainWk} mm)`]);
+  else if (wet) out.push([1, `Some rain: ${weekday(days.find(x => x.rain >= 3).date)} looks wet (${rainWk} mm)`]);
+  if (dirt && before >= 25) out.push([2, `Trails likely muddy: ${Math.round(before)} mm of rain in the 3 days before`]);
+  else if (dirt && before >= 10) out.push([1, `Trails may be wet: ${Math.round(before)} mm of rain in the 3 days before`]);
+  if (days.some(x => (x.wind || 0) >= 45)) out.push([1, "Windy: gusty weekend"]);
+  const level = Math.max(0, ...out.map(o => o[0]));
+  const reasons = out.sort((a, b) => b[0] - a[0]).map(o => o[1]);
+  if (!reasons.length) reasons.push(`Looks dry, highs around ${Math.round(hi)}°C` + (lo < 8 ? `, lows ${Math.round(lo)}°C` : ""));
+  return { rating: ["good", "mixed", "poor"][level], reasons };
+}
+/** the rating for the days picked in "When"; falls back to the 7-day one if the weekend can't be worked out */
+function ratedNow(d) {
+  const c = condOf(d); if (!c?.rated) return null;
+  if (!isWeekend()) return c.rated;
+  if (c._wk === undefined) c._wk = rateWeekend(d, c);
+  return c._wk || c.rated;
+}
 /** the rating only while it means something now; null when out of season */
-const liveCond = (d) => status(d).live ? condOf(d).rated.rating : null;
+const liveCond = (d) => status(d).live ? ratedNow(d).rating : null;
 function condText(d) {
   const r = liveCond(d);
-  return r ? `${COND[r].label} riding this week` : status(d).label;
+  return r ? `${COND[r].label} riding ${whenText()}` : status(d).label;
 }
 
 
@@ -505,7 +541,7 @@ function popupHTML(d) {
     <div class="row"><span style="color:${CAT[d.category].color}">${isRoute(d) ? "◆" : "●"}</span> ${esc(typeLine(d))} · ${esc(d.country)}</div>
     ${isRoute(d) ? "" : `<div class="row muted">${esc(subLabel(d))}</div>`}
     <div class="big">${r ? `<span style="color:${COND[r].color}">●</span> ` : ""}<b>${esc(condText(d))}</b></div>
-    ${r ? `<div class="row">${esc(c.rated.reasons[0])}</div>` : ""}
+    ${r ? `<div class="row">${esc(ratedNow(d).reasons[0])}</div>` : ""}
     ${d.stats ? `<div class="row">${statsText(d)}</div>` : ""}
     ${month ? `<div class="row">${month}</div>` : ""}
     ${d.advisory ? `<div class="row" style="color:#a3341f">⚠ Travel advisory: see details</div>` : ""}
@@ -555,7 +591,10 @@ function renderControls() {
   document.querySelectorAll("#colorBy button").forEach(b => b.classList.toggle("on", b.dataset.v === state.colorBy));
   document.querySelectorAll("#crowdMax button").forEach(b => b.classList.toggle("on", +b.dataset.v === state.crowdMax));
   document.querySelectorAll("#minCond button").forEach(b => b.classList.toggle("on", b.dataset.v === state.minCond));
-  wxCSS(); $("#wxChips").innerHTML = wxChipsHTML("rain", state.wxChips, state.wxWhen);
+  wxCSS(); $("#wxWhen").innerHTML = wxWhenHTML(state.wxWhen, ["Next 7 days", "This weekend"]);
+  $("#wxChips").innerHTML = wxChipsHTML("rain", state.wxChips, state.wxWhen, { noWhen: true });
+  $('#colorBy button[data-v="cond"]').textContent = `Conditions ${whenText()}`;
+  $('#sortBy option[value="cond"]').textContent = `Best conditions ${whenText()}`;
   $("#sortBy").value = state.sort;
 }
 
@@ -585,6 +624,10 @@ function bindControls() {
   $("#hideOut").addEventListener("change", (e) => { state.hideOut = e.target.checked; refresh(); });
   $("#colorBy").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; state.colorBy = b.dataset.v; state.colorByChosen = true; renderControls(); refresh(); });
   $("#crowdMax").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; state.crowdMax = +b.dataset.v; renderControls(); refresh(); });
+  $("#wxWhen").addEventListener("click", (e) => {
+    const w = e.target.closest("[data-wxwhen]"); if (!w) return;
+    state.wxWhen = w.dataset.wxwhen; renderControls(); refresh();
+  });
   $("#wxChips").addEventListener("click", (e) => {
     const c = e.target.closest("[data-wxchip]"), w = e.target.closest("[data-wxwhen]");
     if (c) { const k = c.dataset.wxchip; state.wxChips = state.wxChips.includes(k) ? state.wxChips.filter(x => x !== k) : [...state.wxChips, k]; }
@@ -620,11 +663,12 @@ function showWelcome() {
   if (state.welcomed || new URLSearchParams(location.search).has("nowelcome")) return;
   const el = $("#welcome");
   el.innerHTML = `
+    <button class="welcome-x" data-welcome="close" aria-label="Close and explore the map" title="Close and explore the map">×</button>
     <h2 id="welcomeTitle">Welcome to Wayward Bike</h2>
     <p>A map of ${Math.floor(DEST.length / 10) * 10}+ places to ride worldwide, from bike parks and famous climbs to gravel back roads and multi-day routes, with riding conditions updated daily.</p>
     <div class="welcome-btns">
       <button class="primary" data-welcome="now">Where's good right now?</button>
-      <button data-welcome="explore">Explore beyond the usual</button>
+      <button data-welcome="explore">Explore beyond the usual<span>Hides the busiest, best-known places</span></button>
     </div>
     <p class="muted">Tap any dot for its card. Filters live in the side panel.</p>`;
   el.classList.remove("hidden");
@@ -636,13 +680,18 @@ function showWelcome() {
       openSidebar();
       const sec = $("#wxChips").closest("section");
       setTimeout(() => { sec.scrollIntoView({ behavior: "smooth", block: "start" }); sec.classList.add("flash"); setTimeout(() => sec.classList.remove("flash"), 2200); }, 250);
+    } else if (b.dataset.welcome === "explore") {
+      state.crowdMax = 3; renderControls(); refresh();
+      openSidebar();
+      const sec = $("#crowdMax").closest("section");
+      setTimeout(() => { sec.scrollIntoView({ behavior: "smooth", block: "start" }); sec.classList.add("flash"); setTimeout(() => sec.classList.remove("flash"), 2200); }, 250);
     } else persist();
   };
 }
 
 function renderLegend() {
   $("#legend").innerHTML = state.colorBy === "cond"
-    ? Object.values(COND).map(c => `<span><i style="background:${c.color}"></i>${c.label}</span>`).join("") + `<span><i style="background:#fff;border:1.5px solid #6f6e69"></i>no data / off-season</span><span><i class="route-key"></i>multi-day route</span><span class="muted" style="width:100%">Riding conditions over the next 7 days. Ring = main type.</span>`
+    ? Object.values(COND).map(c => `<span><i style="background:${c.color}"></i>${c.label}</span>`).join("") + `<span><i style="background:#fff;border:1.5px solid #6f6e69"></i>no data / off-season</span><span><i class="route-key"></i>multi-day route</span><span class="muted" style="width:100%">Riding conditions ${isWeekend() ? "this weekend" : "over the next 7 days"}. Ring = main type.</span>`
     : Object.values(CAT).map(c => `<span><i style="background:${c.color}"></i>${c.label}</span>`).join("") + `<span><i class="route-key"></i>multi-day route</span>` + (state.months.length ? `<span class="muted" style="width:100%">Ringed dot = a best month · faded = out of season in all picked months</span>` : "");
 }
 
@@ -817,8 +866,8 @@ function renderDetail(id) {
       ${c?.rated ? `
       <div class="wx-sub">Next 7 days</div>
       <div class="snow-head">
-        <div><div class="hero" style="${r ? "" : "color:#8a8984"}">${r ? `<i class="cdot" style="background:${COND[r].color}"></i>${COND[r].label}` : "n/a"}</div><div class="hero-sub">${r ? "next 7 days" : esc(st.label)}</div></div>
-        <div class="hero-sub" style="flex:1">${r ? c.rated.reasons.map(esc).join("<br>") : `Forecast for the next 7 days, for reference: ${c.rated.reasons.map(esc).join("; ")}`}</div>
+        <div><div class="hero" style="${r ? "" : "color:#8a8984"}">${r ? `<i class="cdot" style="background:${COND[r].color}"></i>${COND[r].label}` : "n/a"}</div><div class="hero-sub">${r ? (isWeekend() ? "this weekend" : "next 7 days") : esc(st.label)}</div></div>
+        <div class="hero-sub" style="flex:1">${r ? ratedNow(d).reasons.map(esc).join("<br>") : `Forecast for the next 7 days, for reference: ${c.rated.reasons.map(esc).join("; ")}`}</div>
       </div>
       <div class="days">${c.next7.map(x => `<div class="day ${x.rain >= 3 ? "wet" : ""}"><b>${weekday(x.date)}</b><span class="hi">${Math.round(x.tmax)}°</span><span class="lo">${Math.round(x.tmin)}°</span><span class="rain">${x.rain >= 0.5 ? (x.rain < 10 ? x.rain.toFixed(1) : Math.round(x.rain)) + " mm" : "dry"}</span></div>`).join("")}</div>
       ${c.wx ? `<div class="wx-sub">Right now</div>${wxStripHTML(c.wx, { kind: "rain", where: `at ~${num(d.refElev)} m (modelled)` })}` : ""}
@@ -983,7 +1032,7 @@ function openCompare() {
       <tbody>
         ${row("Type", it => `${esc(typeLine(it.d))}<br><span class='muted'>${esc(subLabel(it.d))}</span>`)}
         ${row("Where", it => `${esc(it.d.region)}, ${esc(it.d.country)}`)}
-        ${row(`This week ${info("cond")}`, it => { const r = liveCond(it.d); return `${r ? `<i class="cdot sm" style="background:${COND[r].color}"></i>` : ""}<b>${esc(condText(it.d))}</b>${r ? `<br><span class="muted">${esc(it.c.rated.reasons[0])}</span>` : ""}`; })}
+        ${row(`${isWeekend() ? "This weekend" : "This week"} ${info("cond")}`, it => { const r = liveCond(it.d); return `${r ? `<i class="cdot sm" style="background:${COND[r].color}"></i>` : ""}<b>${esc(condText(it.d))}</b>${r ? `<br><span class="muted">${esc(ratedNow(it.d).reasons[0])}</span>` : ""}`; })}
         ${row(`Season / best ${info("whenToGo")}`, it => `${seasonText(it.d)} / <b>${it.d.best.map(b => MONTHS[b - 1]).join(", ") || "any month"}</b>`)}
         ${row((m ? `In ${monthsLabel()}` : "Timing fit"), it => { const ft = fitText(it.d); return ft ? `<span class="${ft.cls}">● ${ft.text}</span>` : "<span class='muted'>pick months</span>"; })}
         ${row(`Weather in ${m ? "your months" : "best month"} ${info("weather")}`, it => { const c = clim(it); return c ? `${Math.round(c.tmax)}°C highs, ${Math.round(c.tmin)}°C lows · ${Math.round(c.rainDays)} rain days · ${c.sun} h sun/day <span class="muted">(${MONTHS[monthOf(it) - 1]})</span>` : "–"; })}
@@ -1040,7 +1089,7 @@ async function boot() {
   document.addEventListener("pointerover", warmTally); document.addEventListener("focusin", warmTally);
   $("#modalClose").onclick = closeModal;
   $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("#modal").classList.contains("hidden")) closeModal(); else if ($("#sidebar").classList.contains("open")) { $("#sidebar").classList.remove("open"); document.body.classList.remove("sb-open"); } hideTip(); } });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (!$("#welcome").classList.contains("hidden")) { $("#welcome [data-welcome=close]").click(); return; } if (!$("#modal").classList.contains("hidden")) closeModal(); else if ($("#sidebar").classList.contains("open")) { $("#sidebar").classList.remove("open"); document.body.classList.remove("sb-open"); } hideTip(); } });
   window.addEventListener("popstate", routeFromHash);
   window.addEventListener("hashchange", routeFromHash);
 }

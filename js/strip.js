@@ -50,7 +50,7 @@ export function wxSummary(wx, kind) {
   if (kind === "snow") rows.push([`${sw(SNOW)}Snow`, `<b>${r0(sum(past("snow")))} cm</b>`, `<b>${r0(sum(next("snow")))} cm</b>`]);
   rows.push([`${sw(kind === "snow" ? RAIN_ON_SNOW : RAIN, kind === "snow")}Rain`, rainCell(past("rain")), rainCell(next("rain"))]);
   if (kind !== "snow") { const dry = (a) => days(a, v => (v || 0) < 1); rows.push([`${sw(DRY, true)}Dry`, `<b>${dry(past("rain"))} days</b>`, `<b>${dry(next("rain"))} days</b>`]); }
-  return `<span class="h"></span><span class="h">Last 10 days</span><span class="h">Next 10 days <span class="muted">(forecast)</span></span>` +
+  return `<span class="h"></span><span class="h">Last 10 days</span><span class="h">From today <span class="muted">(10-day forecast)</span></span>` +
     rows.map(r => r.map((c, i) => `<span class="${i ? "" : "k"}">${c}</span>`).join("")).join("");
 }
 
@@ -131,11 +131,8 @@ export const WX_CHIPS = {
         const n = k.filter(i => sunnyDay(wx, i)).length; return w === "weekend" ? k.length > 0 && n === k.length : n >= 4; } },
   },
   rain: {
-    dryLately: { label: "Dry lately", week: "under 5 mm of rain in the last 7 days", weekend: "under 5 mm of rain in the 5 days before Saturday",
+    dryLately: { label: "Trails likely dry", week: "under 5 mm of rain in the last 7 days, so less mud", weekend: "under 5 mm of rain in the 5 days before Saturday, so less mud",
       test: (wx, w) => w === "weekend" ? (() => { const k = weekendIdx(wx); return k.length && total(wx.rain, k[0] - 5, k[0] - 1) < 5; })() : total(wx.rain, wx.today - 7, wx.today - 1) < 5 },
-    dryAhead: { label: "Dry ahead", week: "at most 1 wet day (1+ mm) in the next 7", weekend: "dry on Saturday and Sunday",
-      test: (wx, w) => { const k = w === "weekend" ? weekendIdx(wx) : [0, 1, 2, 3, 4, 5, 6].map(j => wx.today + j);
-        const wet = k.filter(i => (wx.rain[i] || 0) >= 1).length; return w === "weekend" ? k.length > 0 && wet === 0 : wet <= 1; } },
   },
 };
 // true if the place passes every chip picked; places with no strip data never pass
@@ -144,12 +141,15 @@ export function wxPasses(wx, kind, picked, when) {
   if (!wx || !Array.isArray(wx.rain) || (kind === "snow" && !wx.snow)) return false;
   return picked.every(k => WX_CHIPS[kind][k] ? !!WX_CHIPS[kind][k].test(wx, when) : true);
 }
-// the chip row + week/weekend switch, and a line spelling out what the picked chips mean
-export function wxChipsHTML(kind, picked, when) {
+// the week/weekend switch on its own, so a site can put it above its rating as well as the chips
+export function wxWhenHTML(when, labels = ["Around now", "This weekend"]) {
+  return `<div class="seg wx-when"><button data-wxwhen="week" class="${when === "week" ? "on" : ""}">${labels[0]}</button><button data-wxwhen="weekend" class="${when === "weekend" ? "on" : ""}">${labels[1]}</button></div>`;
+}
+// the chip row + week/weekend switch (leave the switch out with noWhen), and a line spelling out what the picked chips mean
+export function wxChipsHTML(kind, picked, when, { noWhen = false } = {}) {
   const defs = WX_CHIPS[kind];
   const chips = Object.entries(defs).map(([k, c]) => { const on = picked.includes(k);
     return `<button class="chip ${on ? "on" : ""}" data-wxchip="${k}" aria-pressed="${on}">${c.label}</button>`; }).join("");
-  const seg = `<div class="seg wx-when"><button data-wxwhen="week" class="${when === "week" ? "on" : ""}">Around now</button><button data-wxwhen="weekend" class="${when === "weekend" ? "on" : ""}">This weekend</button></div>`;
   const rules = (picked.length ? picked : Object.keys(defs)).map(k => `<b>${defs[k].label}</b>: ${defs[k][when]}`).join("<br>");
-  return `${seg}<div class="wx-chips">${chips}</div><div class="wx-rules">${rules}</div>`;
+  return `${noWhen ? "" : wxWhenHTML(when)}<div class="wx-chips">${chips}</div><div class="wx-rules">${rules}</div>`;
 }
